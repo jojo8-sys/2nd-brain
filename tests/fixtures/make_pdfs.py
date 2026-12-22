@@ -1,6 +1,9 @@
-"""Regenerate the PDF fixtures. The output is committed, so only run this to change them.
+"""Regenerate the PDFs in the fixture vault. The output is committed, so only run this to change them.
 
 python -m pip install reportlab && python tests/fixtures/make_pdfs.py
+
+The PDFs in `fixtures/pdf/` come from other programs, because each one writes PDF differently:
+office-export.md went through pandoc and LibreOffice, and browser-print.html was printed by Chromium.
 """
 
 from __future__ import annotations
