@@ -1,0 +1,7 @@
+* text=auto eol=lf
+*.pdf binary
+*.png binary
+*.ico binary
+*.icns binary
+# Fixtures are tested byte for byte (encodings, line endings, hashes), so Git must not change them.
+tests/fixtures/** -text
