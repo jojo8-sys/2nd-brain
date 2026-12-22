@@ -674,18 +674,18 @@ class Storage:
         return json.dumps([tag for tag in map(normalise_tag, tags) if tag], ensure_ascii=False)
 
     def get_sections(self, doc_id: int) -> list[Section]:
-        """The document's text, with the chunks of each section joined again. A copy shows its original's."""
-        document = self.get_document(doc_id)
-        source = document.duplicate_of or doc_id
-        groups = itertools.groupby(self.get_chunks(source), key=lambda chunk: chunk.section_heading)
+        """The document's text, with the chunks of each section joined again."""
+        groups = itertools.groupby(self.get_chunks(doc_id), key=lambda chunk: chunk.section_heading)
         return [Section(heading, "\n\n".join(chunk.content for chunk in group)) for heading, group in groups]
 
     def get_chunks(self, doc_id: int) -> list[Chunk]:
+        """The document's text in reading order. A copy has none of its own, so it shows its original's."""
+        source = self.get_document(doc_id).duplicate_of or doc_id
         with self._read() as db:
             rows = db.execute(
                 "SELECT id, doc_id, section_heading, chunk_index, content FROM chunks "
                 "WHERE doc_id = ? ORDER BY chunk_index",
-                (doc_id,),
+                (source,),
             ).fetchall()
         return [Chunk(**dict(row)) for row in rows]
 
@@ -836,8 +836,8 @@ class Storage:
         title: str,
         source_doc_ids: Sequence[int],
         markdown_output: str,
-        file_path: str,
         origin: str,
+        file_path: str = "",
         meta: dict[str, Any] | None = None,
         created_at: str | None = None,
     ) -> Brief:
@@ -872,6 +872,10 @@ class Storage:
         if row is None:
             raise SecondBrainError(f"There is no brief with ID {brief_id}. It may have been deleted.")
         return _brief(row)
+
+    def set_brief_file(self, brief_id: int, file_path: str) -> None:
+        with self._write() as db:
+            db.execute("UPDATE briefs SET file_path = ? WHERE id = ?", (file_path, brief_id))
 
     def delete_brief(self, brief_id: int) -> None:
         with self._write() as db:
