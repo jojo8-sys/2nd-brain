@@ -18,11 +18,15 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        os: [ubuntu-latest, windows-latest]
         python: ["3.11", "3.13"]
         include:
           - os: ubuntu-latest
             python: "3.14"
+          - os: macos-latest # Apple silicon
+            python: "3.13"
+          - os: macos-15-intel # older Macs
+            python: "3.11"
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     steps:
