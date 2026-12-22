@@ -6,10 +6,13 @@ connection stays open to stop SQLite from checkpointing the write-ahead log afte
 
 from __future__ import annotations
 
+import itertools
 import json
 import os
+import re
 import sqlite3
 import time
+from collections import defaultdict
 from collections.abc import Iterable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -21,8 +24,13 @@ from pydantic import ValidationError
 
 from core import SecondBrainError
 from core.config import Settings, make_private_dir
+from core.parsers import Section
+from core.tagging import FUNCTION_WORDS, normalise_tag
 
 BUSY_TIMEOUT_SECONDS = 15
+MAX_QUERY_TERMS = 30
+SNIPPETS_PER_DOCUMENT = 3
+MARK_START, MARK_END = "\x02", "\x03"  # around the matching words in a snippet
 FTS_TOKENIZER = "porter unicode61 remove_diacritics 2"
 
 # Append new migrations; never edit one that has shipped. PRAGMA user_version counts those applied.
@@ -159,6 +167,7 @@ class KnownFile:
     size_bytes: int
     mtime_ns: int
     status: str
+    status_detail: str | None
     duplicate_of: int | None
 
 
@@ -189,6 +198,19 @@ class Chunk:
 
 
 @dataclass(frozen=True)
+class Snippet:
+    section_heading: str
+    text: str  # matching words are between MARK_START and MARK_END
+
+
+@dataclass(frozen=True)
+class SearchHit:
+    document: Document
+    match: str  # 'all' words, only 'some' of them, or 'partial': the letters inside longer words
+    snippets: list[Snippet]
+
+
+@dataclass(frozen=True)
 class Brief:
     id: int
     workflow_type: str
@@ -205,6 +227,70 @@ _DOCUMENT_COLUMNS = (
     "d.id, d.folder_id, d.rel_path, d.title, d.file_type, d.modified_at, d.indexed_at, d.size_bytes, "
     "d.tags_json, d.tags_source, d.status, d.status_detail, d.duplicate_of"
 )
+
+
+_KNOWN_FILE_COLUMNS = (
+    "d.id, d.folder_id, d.file_path, d.rel_path, d.sha256_hash, d.size_bytes, d.mtime_ns, d.status, "
+    "d.status_detail, d.duplicate_of"
+)
+
+# Keeps documents that have every requested tag. Asking for `project` also finds `project/alpha`.
+_TAG_FILTER = """NOT EXISTS (
+    SELECT 1 FROM json_each(:tags) AS wanted WHERE NOT EXISTS (
+        SELECT 1 FROM json_each(d.tags_json) AS own
+        WHERE own.value = wanted.value OR substr(own.value, 1, length(wanted.value) + 1) = wanted.value || '/'
+    )
+)"""
+
+_QUERY_TERM = re.compile(r'"([^"]+)"|(\S+)')
+_NUMBER = re.compile(r"\W*(\d{1,3}(?:,\d{3})+|[1-9]\d{3,11})(\.\d+)?\W*")
+_NO_WORD_SPACES = re.compile(
+    r"[\u0e00-\u0eff\u1000-\u109f\u1780-\u17ff\u3040-\u30ff\u3400-\u9fff\uf900-\ufaff]"
+)
+
+
+def _query_terms(query: str) -> list[tuple[str, bool]]:
+    """Words and "quoted phrases" with at least one letter or digit, and whether each was quoted."""
+    terms = []
+    for phrase, word in _QUERY_TERM.findall(query):
+        text = re.sub(r'[\x00-\x1f"\ud800-\udfff]+', " ", phrase or word).strip()
+        if any(map(str.isalnum, text)):
+            terms.append((text, bool(phrase)))
+    return terms[:MAX_QUERY_TERMS]
+
+
+def _spellings(term: str) -> list[str]:
+    """`1850` and `1,850` are the same number, but FTS5 sees one word in the first and two in the second."""
+    number = _NUMBER.fullmatch(term)
+    if not number:
+        return [term]
+    digits, decimals = number[1].replace(",", ""), number[2] or ""
+    return [digits + decimals, f"{int(digits):,}" + decimals]
+
+
+def build_match_query(query: str, *, any_term: bool = False) -> str | None:
+    """Turn what someone typed into a safe FTS5 expression, or None if there is nothing to look for.
+
+    Every term is quoted, so FTS5 operators in the text have no effect. The last word also matches longer
+    words that start with it, which makes results appear while typing.
+    """
+    terms = _query_terms(query)
+    if any_term:  # "what is the rent" is a search for "rent"; the other words are in every note
+        terms = [term for term in terms if term[0].casefold() not in FUNCTION_WORDS["en"]] or terms
+    expressions = []
+    for position, (term, quoted) in enumerate(terms, 1):
+        prefix = "*" if position == len(terms) and not quoted and len(term) > 1 else ""
+        forms = [f'"{form}"{prefix}' for form in _spellings(term)]
+        expressions.append(f"({' OR '.join(forms)})")
+    return (" OR " if any_term else " AND ").join(expressions) or None
+
+
+def _tidy_snippet(text: str) -> str:
+    """Put a snippet on one line, with table rows separated by dots."""
+    text = re.sub(r"\n\|(?: :?-+:? \|)+", "", text)
+    text = re.sub(r" *\|\n\| *", " · ", text)
+    text = re.sub(r"(?:^|(?<=\n))\| | \|(?=\n|$)", "", text)
+    return " ".join(text.split())
 
 
 def _document(row: sqlite3.Row) -> Document:
@@ -418,11 +504,32 @@ class Storage:
 
     def known_files(self) -> dict[str, KnownFile]:
         with self._read() as db:
+            rows = db.execute(f"SELECT {_KNOWN_FILE_COLUMNS} FROM documents d ORDER BY d.id")  # noqa: S608
+            return {row["file_path"]: KnownFile(**dict(row)) for row in rows}
+
+    def find_original(self, sha256_hash: str) -> int | None:
+        """The id of the indexed document with this content, if there is one."""
+        with self._read() as db:
+            row = db.execute(
+                "SELECT id FROM documents WHERE sha256_hash = ? AND status = 'ok' ORDER BY id", (sha256_hash,)
+            ).fetchone()
+        return row["id"] if row else None
+
+    def orphaned_duplicates(self) -> list[KnownFile]:
+        """Copies whose original was removed or changed, so their content is no longer searchable."""
+        with self._read() as db:
             rows = db.execute(
-                "SELECT id, folder_id, file_path, rel_path, sha256_hash, size_bytes, mtime_ns, status, "
-                "duplicate_of FROM documents ORDER BY id"
+                f"SELECT {_KNOWN_FILE_COLUMNS} FROM documents d "  # noqa: S608 - fixed columns
+                "WHERE d.status = 'duplicate' AND NOT EXISTS (SELECT 1 FROM documents original "
+                "WHERE original.id = d.duplicate_of AND original.status = 'ok' "
+                "AND original.sha256_hash = d.sha256_hash) ORDER BY d.id"
             ).fetchall()
-        return {row["file_path"]: KnownFile(**dict(row)) for row in rows}
+        return [KnownFile(**dict(row)) for row in rows]
+
+    def forget_hashes(self) -> None:
+        """Make the next scan read every file again. Ids and text stay until then."""
+        with self._write() as db:
+            db.execute("UPDATE documents SET sha256_hash = ''")
 
     def save_document(
         self,
@@ -509,10 +616,6 @@ class Storage:
                 ),
             )
 
-    def set_document_title(self, doc_id: int, title: str) -> None:
-        with self._write() as db:
-            db.execute("UPDATE documents SET title = ? WHERE id = ?", (title, doc_id))
-
     def set_document_tags(self, doc_id: int, tags: Sequence[str], source: str) -> None:
         with self._write() as db:
             db.execute(
@@ -534,6 +637,49 @@ class Storage:
             raise SecondBrainError(f"There is no document with ID {doc_id}. It may have been removed.")
         return _document(row)
 
+    def list_documents(
+        self, *, tags: Sequence[str] = (), statuses: Sequence[str] = ("ok",), limit: int = 50, offset: int = 0
+    ) -> list[Document]:
+        """Documents by last change, newest first."""
+        with self._read() as db:
+            rows = db.execute(
+                f"SELECT {_DOCUMENT_COLUMNS} FROM documents d "  # noqa: S608 - fixed SQL parts
+                f"WHERE d.status IN (SELECT value FROM json_each(:statuses)) AND {_TAG_FILTER} "
+                "ORDER BY d.modified_at DESC, d.id DESC LIMIT :limit OFFSET :offset",
+                {
+                    "tags": self._tags_json(tags),
+                    "statuses": json.dumps(list(statuses)),
+                    "limit": limit,
+                    "offset": offset,
+                },
+            ).fetchall()
+        return [_document(row) for row in rows]
+
+    def count_documents(self) -> dict[str, int]:
+        """How many documents have each status."""
+        with self._read() as db:
+            return dict(db.execute("SELECT status, COUNT(*) FROM documents GROUP BY status").fetchall())
+
+    def list_tags(self) -> list[tuple[str, int]]:
+        """Every tag in use and how many documents have it, most common first."""
+        with self._read() as db:
+            rows = db.execute(
+                "SELECT tag.value, COUNT(*) AS uses FROM documents d, json_each(d.tags_json) AS tag "
+                "WHERE d.status = 'ok' GROUP BY tag.value ORDER BY uses DESC, tag.value"
+            ).fetchall()
+        return [tuple(row) for row in rows]
+
+    @staticmethod
+    def _tags_json(tags: Sequence[str]) -> str:
+        return json.dumps([tag for tag in map(normalise_tag, tags) if tag], ensure_ascii=False)
+
+    def get_sections(self, doc_id: int) -> list[Section]:
+        """The document's text, with the chunks of each section joined again. A copy shows its original's."""
+        document = self.get_document(doc_id)
+        source = document.duplicate_of or doc_id
+        groups = itertools.groupby(self.get_chunks(source), key=lambda chunk: chunk.section_heading)
+        return [Section(heading, "\n\n".join(chunk.content for chunk in group)) for heading, group in groups]
+
     def get_chunks(self, doc_id: int) -> list[Chunk]:
         with self._read() as db:
             rows = db.execute(
@@ -542,6 +688,144 @@ class Storage:
                 (doc_id,),
             ).fetchall()
         return [Chunk(**dict(row)) for row in rows]
+
+    # --- search ----------------------------------------------------------------------------------------------
+
+    def search(self, query: str, *, tags: Sequence[str] = (), limit: int = 10) -> list[SearchHit]:
+        """Find documents by their text, headings, title, path and tags. Each one is returned once.
+
+        Documents with all the words together come first, then the best ones with only some of them.
+        If neither exists, look for the typed letters inside longer words.
+        """
+        terms = [term for term, _ in _query_terms(query)]
+        tags_json = self._tags_json(tags)
+        if not terms:
+            return [
+                SearchHit(document, "all", []) for document in self.list_documents(tags=tags, limit=limit)
+            ]
+
+        found: dict[int, tuple[str, list[int]]] = {}  # document id: kind of match, best chunks
+        snippets: dict[int, Snippet] = {}
+        with self._read() as db:
+            db.execute("BEGIN")  # one consistent view, even if the indexer writes meanwhile
+            for match, any_term in (("all", False), ("some", True)):
+                if len(found) >= limit or (any_term and len(terms) == 1):
+                    break
+                expression = build_match_query(query, any_term=any_term)
+                ranked = self._rank(db, expression, tags_json, limit + len(found))
+                fresh = {doc_id: chunk_ids for doc_id, chunk_ids in ranked if doc_id not in found}
+                fresh = dict(itertools.islice(fresh.items(), limit - len(found)))
+                found.update({doc_id: (match, chunk_ids) for doc_id, chunk_ids in fresh.items()})
+                snippets.update(self._snippets(db, expression, itertools.chain(*fresh.values())))
+            if not found or (len(found) < limit and _NO_WORD_SPACES.search(query)):
+                for doc_id, chunk_id, snippet in self._substring_hits(db, terms, tags_json, limit):
+                    if doc_id not in found and len(found) < limit:
+                        found[doc_id] = ("partial", [chunk_id])
+                        snippets[chunk_id] = snippet
+            documents = self._documents_by_id(db, found)
+            openings = self._openings(db, [doc_id for doc_id, (_, chunks) in found.items() if not chunks])
+        return [
+            SearchHit(
+                documents[doc_id], match, [snippets[chunk] for chunk in chunk_ids] or openings.get(doc_id, [])
+            )
+            for doc_id, (match, chunk_ids) in found.items()
+        ]
+
+    @staticmethod
+    def _rank(
+        db: sqlite3.Connection, expression: str, tags_json: str, limit: int
+    ) -> list[tuple[int, list[int]]]:
+        """Rank by text and by title, path and tags, then merge the two lists by position."""
+        values = {"match": expression, "tags": tags_json, "limit": 4 * limit + 20}
+        by_text = db.execute(
+            f"""WITH hits AS MATERIALIZED (
+                SELECT rowid AS chunk_id, bm25(chunks_fts, 3.0, 1.0) AS score
+                FROM chunks_fts WHERE chunks_fts MATCH :match
+            ), numbered AS (
+                SELECT c.doc_id, h.chunk_id, h.score,
+                    ROW_NUMBER() OVER (PARTITION BY c.doc_id ORDER BY h.score, h.chunk_id) AS place,
+                    MIN(h.score) OVER (PARTITION BY c.doc_id) AS best
+                FROM hits h JOIN chunks c ON c.id = h.chunk_id JOIN documents d ON d.id = c.doc_id
+                WHERE d.status = 'ok' AND {_TAG_FILTER}
+            )
+            SELECT doc_id, chunk_id FROM numbered WHERE place <= {SNIPPETS_PER_DOCUMENT}
+            ORDER BY best, doc_id, place LIMIT :limit * {SNIPPETS_PER_DOCUMENT}""",  # noqa: S608 - fixed SQL parts
+            values,
+        ).fetchall()
+        by_name = db.execute(
+            f"""SELECT d.id AS doc_id FROM documents_fts JOIN documents d ON d.id = documents_fts.rowid
+            WHERE documents_fts MATCH :match AND d.status = 'ok' AND {_TAG_FILTER}
+            ORDER BY bm25(documents_fts, 5.0, 1.0, 3.0), d.id LIMIT :limit""",  # noqa: S608 - fixed SQL parts
+            values,
+        ).fetchall()
+        chunks: dict[int, list[int]] = defaultdict(list)
+        scores: dict[int, float] = defaultdict(float)
+        for rows in (by_text, by_name):
+            for place, doc_id in enumerate(dict.fromkeys(row["doc_id"] for row in rows)):
+                scores[doc_id] += 1 / (60 + place)
+        for row in by_text:
+            chunks[row["doc_id"]].append(row["chunk_id"])
+        order = sorted(scores, key=lambda doc_id: -scores[doc_id])
+        return [(doc_id, chunks[doc_id]) for doc_id in order]
+
+    @staticmethod
+    def _snippets(db: sqlite3.Connection, expression: str, chunk_ids: Iterable[int]) -> dict[int, Snippet]:
+        rows = db.execute(
+            "SELECT rowid, section_heading, snippet(chunks_fts, 1, ?, ?, ' … ', 48) AS text FROM chunks_fts "
+            "WHERE chunks_fts MATCH ? AND rowid IN (SELECT value FROM json_each(?))",
+            (MARK_START, MARK_END, expression, json.dumps(list(chunk_ids))),
+        )
+        return {row["rowid"]: Snippet(row["section_heading"], _tidy_snippet(row["text"])) for row in rows}
+
+    @staticmethod
+    def _substring_hits(
+        db: sqlite3.Connection, terms: Sequence[str], tags_json: str, limit: int
+    ) -> Iterator[tuple[int, int, Snippet]]:
+        """Search without word boundaries: half-remembered words, and languages written without spaces."""
+        terms = terms[:8]
+        values: dict[str, Any] = {"tags": tags_json, "limit": limit * SNIPPETS_PER_DOCUMENT}
+        conditions = []
+        for number, term in enumerate(terms):
+            values[f"term{number}"] = "%" + re.sub(r"([%_\\])", r"\\\1", term) + "%"
+            conditions.append(
+                f"(c.content LIKE :term{number} ESCAPE '\\' OR c.section_heading LIKE :term{number} ESCAPE '\\' "
+                f"OR d.title LIKE :term{number} ESCAPE '\\')"
+            )
+        rows = db.execute(
+            "SELECT c.doc_id, c.id, c.section_heading, c.content "  # noqa: S608 - fixed SQL parts
+            "FROM chunks c JOIN documents d ON d.id = c.doc_id "
+            f"WHERE d.status = 'ok' AND {_TAG_FILTER} AND {' AND '.join(conditions)} "
+            "ORDER BY d.modified_at DESC, c.id LIMIT :limit",
+            values,
+        )
+        pattern = re.compile("|".join(map(re.escape, terms)), re.IGNORECASE)
+        for row in rows:
+            first = pattern.search(row["content"])
+            start = max(0, first.start() - 80) if first else 0
+            excerpt = pattern.sub(
+                lambda word: MARK_START + word[0] + MARK_END, row["content"][start : start + 300]
+            )
+            text = ("… " if start else "") + excerpt
+            yield row["doc_id"], row["id"], Snippet(row["section_heading"], _tidy_snippet(text))
+
+    @staticmethod
+    def _openings(db: sqlite3.Connection, doc_ids: Sequence[int]) -> dict[int, list[Snippet]]:
+        """The first lines of documents that were found by their title, path or tags."""
+        rows = db.execute(
+            "SELECT doc_id, section_heading, substr(content, 1, 300) AS text FROM chunks "
+            "WHERE chunk_index = 0 AND doc_id IN (SELECT value FROM json_each(?))",
+            (json.dumps(doc_ids),),
+        )
+        return {row["doc_id"]: [Snippet(row["section_heading"], _tidy_snippet(row["text"]))] for row in rows}
+
+    @staticmethod
+    def _documents_by_id(db: sqlite3.Connection, doc_ids: Iterable[int]) -> dict[int, Document]:
+        rows = db.execute(
+            f"SELECT {_DOCUMENT_COLUMNS} FROM documents d "  # noqa: S608 - fixed columns
+            "WHERE d.id IN (SELECT value FROM json_each(?))",
+            (json.dumps(list(doc_ids)),),
+        )
+        return {row["id"]: _document(row) for row in rows}
 
     # --- briefs ----------------------------------------------------------------------------------------------
 

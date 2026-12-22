@@ -266,11 +266,8 @@ def test_running_page_headers_are_not_headings():
 
 
 def test_scans_with_random_font_sizes_have_no_headings():
-    source = random.Random(1)
-    page = [
-        (f"Recognised line number {n}", source.choice([9.0, 10.0, 11.5, 12.5, 13.0]), False)
-        for n in range(60)
-    ]
+    sizes = [9.0, 9.0, 11.5, 12.5, 13.0]
+    page = [(f"Recognised line {chr(97 + n % 26)}{n}", sizes[n % 5], False) for n in range(60)]
     assert heading_texts(page) == {}
 
 

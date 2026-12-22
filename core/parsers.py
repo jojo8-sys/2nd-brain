@@ -128,6 +128,25 @@ def _tidy_heading(text: str) -> str:
     return " ".join(clean_text(text).split()).replace(HEADING_SEPARATOR, " › ")[:200]
 
 
+def find_sections(sections: Sequence[Section], wanted: str) -> list[Section]:
+    """Return the section called `wanted` and everything below it, or nothing if there is no such section.
+
+    The full path or any part of it works, in any case and without the page number.
+    """
+
+    def plain(heading: str) -> str:
+        return re.sub(r" \(p\. \d+\)$", "", " ".join(heading.split())).casefold()
+
+    name = plain(wanted)
+    exact = [section for section in sections if section.heading.casefold() == wanted.strip().casefold()]
+    if exact and sum(plain(section.heading) == name for section in sections) > 1:
+        return exact  # only the page number tells sections with the same name apart
+    paths = [f"{HEADING_SEPARATOR}{plain(section.heading)}{HEADING_SEPARATOR}" for section in sections]
+    part = f"{HEADING_SEPARATOR}{name}{HEADING_SEPARATOR}"
+    from_top = [section for section, path in zip(sections, paths, strict=True) if path.startswith(part)]
+    return from_top or [section for section, path in zip(sections, paths, strict=True) if part in path]
+
+
 def _outline(headings: Sequence[tuple[int, str]]) -> tuple[str | None, list[str]]:
     """Return the document's title, if its headings show one, and each heading's full path.
 
