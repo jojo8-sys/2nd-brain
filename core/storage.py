@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+import time
 from collections.abc import Iterable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -228,6 +229,7 @@ class Storage:
             os.close(os.open(self.database, os.O_CREAT | os.O_RDWR, 0o600))
         try:
             self._anchor = self._connect()
+            self._enable_wal(self._anchor)
             self._migrate(self._anchor)
         except sqlite3.DatabaseError as error:
             self.close()
@@ -252,7 +254,6 @@ class Storage:
         try:
             connection.row_factory = sqlite3.Row
             for pragma in (
-                "journal_mode=WAL",
                 "synchronous=NORMAL",
                 "foreign_keys=ON",
                 "secure_delete=ON",  # overwrite deleted content with zeros
@@ -284,6 +285,23 @@ class Storage:
                 connection.execute("ROLLBACK")
                 raise
             connection.execute("COMMIT")
+
+    @staticmethod
+    def _enable_wal(connection: sqlite3.Connection) -> None:
+        """Let readers and one writer work at the same time. The mode is stored in the file, so this runs once.
+
+        SQLite ignores the busy timeout while it switches a new file to WAL, so the app and the MCP server
+        starting together for the first time would fail with "database is locked" without these retries.
+        """
+        deadline = time.monotonic() + BUSY_TIMEOUT_SECONDS
+        while True:
+            try:
+                connection.execute("PRAGMA journal_mode=WAL")
+                return  # where WAL isn't possible, such as some network drives, SQLite keeps its default mode
+            except sqlite3.OperationalError:
+                if time.monotonic() > deadline:
+                    raise
+            time.sleep(0.02)
 
     @staticmethod
     def _migrate(connection: sqlite3.Connection) -> None:

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import sqlite3
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -56,6 +57,19 @@ def test_opening_at_the_same_time_migrates_once(tmp_path):
     assert all(store.list_folders() == [] for store in stores)
     for store in stores:
         store.close()
+
+
+def test_waits_while_another_process_is_creating_the_database(tmp_path):
+    """SQLite ignores its busy timeout when switching a new file to WAL, so opening used to fail at once."""
+    database = tmp_path / "v.sqlite3"
+    other = sqlite3.connect(database, isolation_level=None, check_same_thread=False)
+    other.execute("CREATE TABLE unrelated(x)")
+    other.execute("BEGIN IMMEDIATE")
+    release = threading.Timer(0.2, other.rollback)
+    release.start()
+    Storage(database).close()
+    release.join()
+    other.close()
 
 
 def test_failed_migration_leaves_no_trace(tmp_path, monkeypatch):
